@@ -53,7 +53,6 @@ Each stage is independent — run them all or pick what you need.
 | Node.js 18+ | Auto-apply | Needed for `npx` to run the Playwright MCP server |
 | LLM API key | Scoring, tailoring, cover letters | Gemini free tier, OpenAI, Groq, or a local model (Ollama/llama.cpp) |
 | Chrome/Chromium | Auto-apply | Auto-detected on most systems |
-| Claude Code CLI | Auto-apply | Install from [claude.ai/code](https://claude.ai/code) |
 
 ### Optional
 
