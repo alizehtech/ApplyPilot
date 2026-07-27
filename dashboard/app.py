@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 
 import pandas as pd
@@ -38,6 +39,10 @@ from applypilot.scoring.scorer import TARGET_COMPANIES_PATH, _DEFAULT_TARGET_COM
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
+# Shared plotly color sequence -- keeps every chart on the same palette
+# instead of plotly's defaults, so the dashboard reads as one system.
+CHART_COLORS = ["#00D4AA", "#4F8BF9", "#F5A623", "#E8546A", "#8B7FD6", "#5CC8C2"]
+
 load_env()
 # Dashboard-specific overrides (e.g. a bigger chat model than scoring uses) --
 # loaded after the shared config so it wins on any key both files set.
@@ -46,7 +51,7 @@ _load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 ensure_dirs()
 init_db()
 
-st.set_page_config(page_title="ApplyPilot", page_icon="\U0001f6e0️", layout="wide")
+st.set_page_config(page_title="ApplyPilot", page_icon="\U0001f3af", layout="wide")
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +75,7 @@ def load_jobs_df() -> pd.DataFrame:
         df["fit_score"] = pd.to_numeric(df["fit_score"], errors="coerce")
         df["discovered_dt"] = pd.to_datetime(df["discovered_at"], errors="coerce", utc=True)
         df["applied_dt"] = pd.to_datetime(df["applied_at"], errors="coerce", utc=True)
+        df["scored_dt"] = pd.to_datetime(df["scored_at"], errors="coerce", utc=True)
         df["posted_dt"] = pd.to_datetime(df["posted_at"], errors="coerce", utc=True).fillna(df["discovered_dt"])
     return df
 
@@ -151,6 +157,129 @@ def save_target_companies(names: list[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Visual identity: header banner, chart styling, pipeline health
+# ---------------------------------------------------------------------------
+
+def _last_data_update() -> tuple[str, pd.Timedelta | None]:
+    """(display string, age) for the most recent discover/score/apply timestamp
+    in the DB. age is None when there's no data at all."""
+    df = load_jobs_df()
+    if df.empty:
+        return "no data yet", None
+    times = pd.concat([df["discovered_dt"], df["scored_dt"], df["applied_dt"]]).dropna()
+    if times.empty:
+        return "no data yet", None
+    age = pd.Timestamp.now(tz="UTC") - times.max()
+    secs = age.total_seconds()
+    if secs < 60:
+        label = "just now"
+    elif secs < 3600:
+        label = f"{int(secs // 60)}m ago"
+    elif secs < 86400:
+        label = f"{int(secs // 3600)}h ago"
+    else:
+        label = f"{int(secs // 86400)}d ago"
+    return label, age
+
+
+def render_header() -> None:
+    """Styled banner shown at the top of every page -- project identity plus
+    a live 'last updated' timestamp, instead of a bare st.title()."""
+    last_updated, _ = _last_data_update()
+    st.markdown(
+        f"""
+        <div style="
+            display:flex; justify-content:space-between; align-items:center;
+            padding: 1rem 1.4rem; margin-bottom: 1rem;
+            background: linear-gradient(135deg, #141922 0%, #1b2230 100%);
+            border: 1px solid #232a38; border-radius: 10px;
+        ">
+            <div>
+                <span style="font-size:1.6rem; font-weight:700; color:#E8EAED;">
+                    &#127919; ApplyPilot
+                </span>
+                <span style="font-size:0.95rem; color:#8b93a1; margin-left:0.85rem;">
+                    AI-powered job search, end to end
+                </span>
+            </div>
+            <div style="font-size:0.8rem; color:#5f6773; text-align:right;">
+                Last data update<br>
+                <span style="color:#00D4AA; font-weight:600;">{last_updated}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def style_chart(fig, title: str, height: int = 340):
+    """Apply one consistent look to every plotly chart in the dashboard:
+    same palette, same height, same dark template, a real title instead of
+    a bare axis label."""
+    fig.update_layout(
+        title=title,
+        template="plotly_dark",
+        height=height,
+        margin=dict(l=10, r=10, t=50, b=10),
+        colorway=CHART_COLORS,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def _pipeline_health() -> tuple[str, str]:
+    """(dot emoji, label) summarizing how fresh the DB is."""
+    _, age = _last_data_update()
+    if age is None:
+        return "\U0001f534", "No data yet"
+    hours = age.total_seconds() / 3600
+    if hours < 2:
+        return "\U0001f7e2", "Up to date"
+    if hours < 24:
+        return "\U0001f7e1", "Stale (2h+)"
+    return "\U0001f534", "Stale (1d+)"
+
+
+def render_sidebar(pages: dict) -> str:
+    """Sidebar shown on every page: pipeline health, quick counts, a
+    one-click pipeline run, page navigation, and a version footer."""
+    st.sidebar.markdown("## \U0001f3af ApplyPilot")
+
+    stats = get_stats()
+    dot, label = _pipeline_health()
+    st.sidebar.markdown(f"{dot} **{label}**", help="Based on the most recent discover/score/apply timestamp in the DB.")
+    st.sidebar.caption(f"{stats['total']} jobs · {stats['scored']} scored · {stats['applied']} applied")
+
+    if st.sidebar.button(
+        "⚡ Run Pipeline", use_container_width=True,
+        help="Runs discover → enrich → score right now, from any page.",
+    ):
+        status = st.sidebar.empty()
+        with st.spinner("Running discover → enrich → score..."):
+            code, _log = run_stage_streaming(["discover", "enrich", "score"], status)
+        status.empty()
+        load_jobs_df.clear()
+        if code == 0:
+            st.sidebar.success("Pipeline finished.")
+        else:
+            st.sidebar.error(f"Exited with code {code}.")
+        st.rerun()
+
+    st.sidebar.divider()
+    selected = st.sidebar.radio("Navigate", list(pages.keys()), label_visibility="collapsed")
+    st.sidebar.divider()
+
+    try:
+        v = _pkg_version("applypilot")
+    except PackageNotFoundError:
+        v = "dev"
+    st.sidebar.caption(f"Built with ApplyPilot · v{v}")
+
+    return selected
+
+
+# ---------------------------------------------------------------------------
 # Pipeline execution
 # ---------------------------------------------------------------------------
 
@@ -208,7 +337,8 @@ def show_run_results() -> None:
 # ---------------------------------------------------------------------------
 
 def page_setup() -> None:
-    st.title("ApplyPilot — Setup / Profile")
+    render_header()
+    st.title("Setup / Profile")
     st.caption(f"Editing files under {APP_DIR}")
 
     profile = load_profile()
@@ -245,6 +375,7 @@ def page_setup() -> None:
                 "Legally authorized to work in your target country?",
                 options=["Yes", "No"],
                 index=0 if work_auth.get("legally_authorized_to_work", True) in (True, "Yes") else 1,
+                help="Used to auto-answer this exact screening question during auto-apply.",
             )
             require_sponsorship = st.selectbox(
                 "Will you now or in the future need sponsorship?",
@@ -385,7 +516,7 @@ def page_setup() -> None:
         st.success(f"Location saved to {SEARCH_CONFIG_PATH}")
 
     st.divider()
-    st.header("4. Target companies")
+    st.header("4. Target companies", help="Any job whose company/site matches one of these (substring, case-insensitive) is scored before everything else.")
     st.caption(
         "Companies whose postings jump to the front of the scoring queue. "
         f"Read/written to {TARGET_COMPANIES_PATH.name} (used by scoring/scorer.py)."
@@ -479,6 +610,7 @@ def page_setup() -> None:
 # ---------------------------------------------------------------------------
 
 def page_overview() -> None:
+    render_header()
     st.title("Overview")
     df = load_jobs_df()
 
@@ -488,21 +620,27 @@ def page_overview() -> None:
     applied = int((df["applied_at"].notna() | df["apply_status"].isin(["applied", "applied_manually"])).sum()) if total else 0
     today = pd.Timestamp.now(tz="UTC").normalize()
     found_today = int((df["discovered_dt"] >= today).sum()) if total else 0
-
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Total discovered", total)
-    c2.metric("Scored", scored)
-    c3.metric("High matches (8+)", high_matches)
-    c4.metric("Applied", applied)
-    c5.metric("Found today", found_today)
+    scored_today = int((df["scored_dt"] >= today).sum()) if total else 0
 
     if total == 0:
-        st.info("No jobs in the database yet — run discovery from the Setup page.")
+        st.info("\U0001f4ed **No jobs yet.** Hit **⚡ Run Pipeline** in the sidebar, or set things up on the Setup page first.")
         return
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Total discovered", total,
+              delta=f"+{found_today} today" if found_today else None,
+              help="All jobs ever discovered, across every source.")
+    c2.metric("Scored", scored,
+              delta=f"+{scored_today} today" if scored_today else None,
+              help="Jobs the LLM has assigned a 1-10 fit score.")
+    c3.metric("High matches (8+)", high_matches, help="Scored jobs with fit_score of 8 or higher.")
+    c4.metric("Applied", applied, help="Jobs marked applied or applied_manually.")
+    c5.metric("Found today", found_today, help="Jobs discovered since midnight UTC today.")
+
+    st.divider()
 
     col_a, col_b = st.columns(2)
     with col_a:
-        st.subheader("Score distribution")
         if scored:
             bucket = pd.cut(
                 df["fit_score"].dropna(), bins=[0, 4, 6, 8, 10],
@@ -510,16 +648,17 @@ def page_overview() -> None:
             )
             dist = bucket.value_counts().reindex(["1-4", "5-6", "7-8", "9-10"]).fillna(0)
             fig = px.bar(x=dist.index, y=dist.values, labels={"x": "Score bucket", "y": "Jobs"})
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(style_chart(fig, "Score Distribution"), use_container_width=True)
         else:
-            st.caption("No scored jobs yet.")
+            st.info("\U0001f4ca No scored jobs yet — run scoring to see the distribution here.")
     with col_b:
-        st.subheader("Jobs by source")
         site_counts = df["site"].fillna("Unknown").value_counts()
-        fig = px.pie(values=site_counts.values, names=site_counts.index)
-        st.plotly_chart(fig, use_container_width=True)
+        fig = px.pie(values=site_counts.values, names=site_counts.index, color_discrete_sequence=CHART_COLORS)
+        st.plotly_chart(style_chart(fig, "Jobs by Source"), use_container_width=True)
 
-    st.subheader("Top companies")
+    st.divider()
+
+    st.subheader("Top companies", help="Ranked by number of postings found; average score only counts jobs that have been scored.")
     comp = df.copy()
     comp["company"] = comp["company"].fillna("Unknown")
     grp = (
@@ -531,32 +670,49 @@ def page_overview() -> None:
     grp["avg_score"] = grp["avg_score"].round(1)
     st.dataframe(grp.reset_index(), hide_index=True, use_container_width=True)
 
+    st.divider()
+
     st.subheader("Discovery over time")
     by_day = df.dropna(subset=["discovered_dt"]).groupby(df["discovered_dt"].dt.date).size()
     if not by_day.empty:
         fig = px.line(x=by_day.index, y=by_day.values, labels={"x": "Date", "y": "Jobs discovered"})
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(style_chart(fig, "Discovery Over Time"), use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
 # Page 3: Job review
 # ---------------------------------------------------------------------------
 
+def _score_badge(score: float) -> str:
+    """Color-coded score badge: red <5, yellow 5-7, green 8+."""
+    if pd.isna(score):
+        return "⚪ —"
+    s = int(score)
+    if s >= 8:
+        return f"\U0001f7e2 {s}"
+    if s >= 5:
+        return f"\U0001f7e1 {s}"
+    return f"\U0001f534 {s}"
+
+
 def page_review() -> None:
+    render_header()
     st.title("Job Review")
     df = load_jobs_df()
     if df.empty:
-        st.info("No jobs in the database yet — run discovery from the Setup page.")
+        st.info("\U0001f4ed **No jobs yet.** Run discovery from the Setup page, or hit ⚡ Run Pipeline in the sidebar.")
         return
 
+    search = st.text_input("\U0001f50d Search title or company", "", placeholder="e.g. \"platform engineer\" or \"Shopify\"")
+
     col1, col2, col3, col4 = st.columns(4)
-    min_score = col1.slider("Min score", 0, 10, 0)
-    fresh_only = col2.checkbox("Posted < 24h")
+    min_score = col1.slider("Min score", 0, 10, 0, help="Hide jobs scored below this (unscored jobs are always hidden by this filter unless set to 0).")
+    fresh_only = col2.checkbox("Posted < 24h", help="Keep only jobs posted (or discovered, if no posted date) within the last day.")
     platforms = sorted(df["site"].dropna().unique().tolist())
-    platform_sel = col3.multiselect("Platform", platforms, default=platforms)
+    platform_sel = col3.multiselect("Platform", platforms, default=platforms, help="Source board or career site.")
     status_values = sorted(s for s in df["apply_status"].dropna().unique().tolist())
     status_options = status_values + ["(new)"]
-    status_sel = col4.multiselect("Status", status_options, default=status_options)
+    status_sel = col4.multiselect("Status", status_options, default=status_options, help="Apply-stage status. \"(new)\" means no attempt yet.")
 
     filt = df.copy()
     filt = filt[filt["fit_score"].fillna(0) >= min_score]
@@ -568,21 +724,30 @@ def page_review() -> None:
     status_norm = filt["apply_status"].fillna("(new)")
     if status_sel:
         filt = filt[status_norm.isin(status_sel)]
+    if search.strip():
+        needle = search.strip().lower()
+        filt = filt[
+            filt["title"].fillna("").str.lower().str.contains(needle, regex=False)
+            | filt["company"].fillna("").str.lower().str.contains(needle, regex=False)
+        ]
 
     st.caption(f"{len(filt)} of {len(df)} jobs match filters")
 
+    if filt.empty:
+        st.info("\U0001f50d No jobs match the current filters — try widening them.")
+        return
+
     show = filt[["title", "company", "fit_score", "site", "apply_status", "location", "url"]].copy()
-    show["apply_status"] = show["apply_status"].fillna("new")
     show = show.sort_values("fit_score", ascending=False, na_position="last")
+    show["Score"] = show["fit_score"].map(_score_badge)
+    show["apply_status"] = show["apply_status"].fillna("new")
+    show = show.drop(columns=["fit_score"])
     st.dataframe(
         show.rename(columns={
-            "title": "Title", "company": "Company", "fit_score": "Score",
+            "title": "Title", "company": "Company",
             "site": "Source", "apply_status": "Status", "location": "Location", "url": "URL",
-        }),
-        column_config={
-            "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=10, format="%d"),
-            "URL": st.column_config.LinkColumn("URL"),
-        },
+        })[["Score", "Title", "Company", "Source", "Status", "Location", "URL"]],
+        column_config={"URL": st.column_config.LinkColumn("URL")},
         hide_index=True,
         use_container_width=True,
         height=500,
@@ -594,21 +759,28 @@ def page_review() -> None:
 # ---------------------------------------------------------------------------
 
 def page_applications() -> None:
+    render_header()
     st.title("Applications")
     df = load_jobs_df()
     if df.empty:
-        st.info("No jobs in the database yet.")
+        st.info("\U0001f4ed **No jobs yet.** Nothing to show until discovery has run at least once.")
         return
 
     applied = df[df["applied_at"].notna() | df["apply_status"].isin(["applied", "applied_manually"])]
 
     c1, c2 = st.columns(2)
-    c1.metric("Total applications", len(applied))
+    c1.metric("Total applications", len(applied), help="Jobs marked applied or applied_manually.")
     avg_score = applied["fit_score"].mean() if not applied.empty else float("nan")
-    c2.metric("Avg score (applied)", f"{avg_score:.1f}" if pd.notna(avg_score) else "—")
+    c2.metric("Avg score (applied)", f"{avg_score:.1f}" if pd.notna(avg_score) else "—",
+              help="Average fit_score across all applied jobs.")
+
+    st.divider()
 
     if applied.empty:
-        st.info("No applications yet — nothing has completed the apply stage on this machine.")
+        st.info(
+            "\U0001f4ec **No applications yet** — approve jobs in Job Review and run "
+            "the apply stage to get started."
+        )
         return
 
     show = applied[["title", "company", "fit_score", "site", "apply_status", "applied_at", "url"]]
@@ -624,9 +796,9 @@ def page_applications() -> None:
 
     by_day = applied.dropna(subset=["applied_dt"]).groupby(applied["applied_dt"].dt.date).size()
     if not by_day.empty:
-        st.subheader("Applications over time")
+        st.divider()
         fig = px.bar(x=by_day.index, y=by_day.values, labels={"x": "Date", "y": "Applications"})
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(style_chart(fig, "Applications Over Time"), use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -662,7 +834,8 @@ def _build_chat_context() -> str:
 
 
 def page_chat() -> None:
-    st.title("Ask the assistant")
+    render_header()
+    st.title("Ask the Assistant")
     st.caption(
         "Backed by Groq (llama-3.3-70b-versatile), configured in dashboard/.env — "
         "same account as scoring, different model since a person reads these replies directly."
@@ -670,6 +843,9 @@ def page_chat() -> None:
 
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
+
+    if not st.session_state.chat_history:
+        st.info("\U0001f44b Ask me anything about your job search — e.g. *\"What's my highest scoring job?\"* or *\"How many jobs came in today?\"*")
 
     for msg in st.session_state.chat_history:
         with st.chat_message(msg["role"]):
@@ -713,6 +889,5 @@ PAGES = {
     "Ask the Assistant": page_chat,
 }
 
-st.sidebar.title("ApplyPilot")
-selected = st.sidebar.radio("Navigate", list(PAGES.keys()))
+selected = render_sidebar(PAGES)
 PAGES[selected]()
