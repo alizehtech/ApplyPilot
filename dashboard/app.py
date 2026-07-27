@@ -9,6 +9,7 @@ Run with: streamlit run dashboard/app.py
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import sqlite3
@@ -108,6 +109,27 @@ def load_resume() -> str:
 def save_resume(text: str) -> None:
     ensure_dirs()
     RESUME_PATH.write_text(text, encoding="utf-8")
+
+
+def extract_resume_text(uploaded_file) -> str:
+    """Pull plain text out of an uploaded .txt/.pdf/.docx resume file."""
+    name = uploaded_file.name.lower()
+    data = uploaded_file.getvalue()
+
+    if name.endswith(".txt"):
+        return data.decode("utf-8", errors="replace")
+
+    if name.endswith(".pdf"):
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(data))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+    if name.endswith(".docx"):
+        import docx
+        doc = docx.Document(io.BytesIO(data))
+        return "\n".join(p.text for p in doc.paragraphs)
+
+    raise ValueError(f"Unsupported file type: {uploaded_file.name}")
 
 
 def load_searches() -> dict:
@@ -441,6 +463,22 @@ def page_setup() -> None:
 
     st.divider()
     st.header("2. Resume")
+
+    uploaded = st.file_uploader(
+        "Upload a resume file (.txt, .pdf, .docx) — replaces the text below",
+        type=["txt", "pdf", "docx"],
+        key="resume_uploader",
+    )
+    if uploaded is not None and st.session_state.get("_last_resume_upload") != uploaded.file_id:
+        try:
+            extracted = extract_resume_text(uploaded)
+        except Exception as e:
+            st.error(f"Couldn't read {uploaded.name}: {e}")
+        else:
+            st.session_state["_last_resume_upload"] = uploaded.file_id
+            st.session_state["resume_text_area"] = extracted
+            st.success(f"Loaded {uploaded.name} — review below, then click Save resume.")
+            st.rerun()
 
     resume_text = st.text_area(
         "Paste your full resume text (experience, skills, projects, education)",
