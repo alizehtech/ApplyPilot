@@ -25,7 +25,6 @@ import streamlit as st
 import yaml
 
 from applypilot.config import (
-    APP_DIR,
     CONFIG_DIR,
     DB_PATH,
     PROFILE_PATH,
@@ -361,7 +360,6 @@ def show_run_results() -> None:
 def page_setup() -> None:
     render_header()
     st.title("Setup / Profile")
-    st.caption(f"Editing files under {APP_DIR}")
 
     profile = load_profile()
     personal = profile.get("personal", {})
